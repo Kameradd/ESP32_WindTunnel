@@ -1,6 +1,6 @@
 /*
  * ESP32_WindTunnel.ino
- * Reconstructed from ESP32-D0WD-V3 flash app image (app_firmware.bin)
+ * Reconstructed & enhanced for 1 kg load cell calibration from ESP32-D0WD-V3 firmware
  * Target: ESP32 Dev Module (Arduino-ESP32 3.x / ESP-IDF 5.5.4)
  *
  * Hardware & Pinout (verified from binary disassembly):
@@ -25,14 +25,15 @@
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WebServer.h>
+#include <Preferences.h>
 #include <Wire.h>
 #include <SPI.h>
 #include <ADS1256.h>
 #include <HX711.h>
 
-// Set to 1 to match the exact flashed binary (snaps readings within +/-2g of 0, 10, 20, 50, 100g).
-// Set to 0 for raw unfiltered HX711 readings.
-#define ENABLE_WEIGHT_SNAP_FILTER 1
+// Disabled (0) for real/calibrated 1 kg load cell measurements.
+// Set to 1 only to reproduce the original binary's +/-2g snap filter around 0, 10, 20, 50, 100g.
+#define ENABLE_WEIGHT_SNAP_FILTER 0
 
 // ---------------- Pin Definitions ----------------
 static const uint8_t ADS_DRDY_PIN  = 27;
@@ -49,19 +50,27 @@ static const uint8_t AS5600_RAW_ANG_REG = 0x0C;
 
 static const uint8_t RANDOM_SEED_PIN = 34;
 
+// ---------------- Default Calibration Constants ----------------
+// Previous 5 kg load cell constant was 205.5; 5x starting estimate for 1 kg cell is 1027.5.
+// Overridden automatically by NVS flash once calibrated via Web UI or Serial.
+static const float DEFAULT_CAL_WEIGHT = 1027.5f;   // HX711 scale factor (counts/g)
+static const float DEFAULT_CAL_SPEED  = 0.011614f; // Wind speed multiplier (m/s per Hz)
+static const float DEFAULT_CAL_RPM    = 1.0f;      // RPM multiplier
+
 // ---------------- WiFi AP Credentials ----------------
 const char* ssid     = "ESP32_WindTunnel";
 const char* password = "password123";
 
-// ---------------- Hardware Objects ----------------
+// ---------------- Hardware & Storage Objects ----------------
 WebServer server(80);
+Preferences prefs;
 ADS1256 ads(ADS_DRDY_PIN, ADS_RESET_PIN, ADS_SYNC_PIN, ADS_CS_PIN, ADS_VREF, &SPI);
 HX711 scale;
 
-// ---------------- Calibration Parameters ----------------
-float cal_weight = 205.5f;      // HX711 scale factor
-float cal_speed  = 0.011614f;   // Wind speed multiplier (m/s per Hz)
-float cal_rpm    = 1.0f;        // RPM multiplier
+// ---------------- Active Calibration Parameters ----------------
+float cal_weight = DEFAULT_CAL_WEIGHT;
+float cal_speed  = DEFAULT_CAL_SPEED;
+float cal_rpm    = DEFAULT_CAL_RPM;
 
 // ---------------- Measurement State ----------------
 float  currentWeight = 0.0f;    // grams (g)
@@ -98,9 +107,12 @@ const char index_html[] PROGMEM = R"rawliteral(
     input[type="number"] { padding: 8px; width: 150px; margin-right: 10px; border: 1px solid #ccc; border-radius: 4px; }
     button { background-color: #28a745; color: white; border: none; padding: 10px 15px; border-radius: 5px; cursor: pointer; font-size: 16px;}
     button.tare { background-color: #dc3545; width: 100%; margin-top: 10px;}
+    button.autocal { background-color: #007BFF; }
+    button.reset { background-color: #6c757d; width: 100%; margin-top: 10px; font-size: 14px; }
     button:hover { opacity: 0.8; }
     .form-group { margin-bottom: 15px; text-align: left; }
     .form-group label { display: block; font-size: 12px; color: #666; margin-bottom: 5px; }
+    .hint { font-size: 11px; color: #777; margin: 4px 0 8px 0; text-align: left; }
   </style>
 </head>
 <body>
@@ -117,11 +129,20 @@ const char index_html[] PROGMEM = R"rawliteral(
 
   <div class="card">
     <h3>Controls & Calibration</h3>
-    <button class="tare" onclick="sendAction('tare')">TARE SCALE (ZERO)</button>
+    <button class="tare" onclick="sendAction('tare')">1. TARE SCALE (ZERO)</button>
+    <hr style="margin: 20px 0; border: 0; border-top: 1px solid #eee;">
+
+    <div class="form-group">
+      <label>2. Auto-Calibrate 1 kg Load Cell (Known Weight in grams)</label>
+      <div class="hint">Tare with empty scale first, place a known weight (e.g. 100 or 500 g), then click Calibrate. Factor saves automatically to flash.</div>
+      <input type="number" id="known_weight" step="0.1" placeholder="e.g. 100">
+      <button class="autocal" onclick="autoCalWeight()">Calibrate</button>
+    </div>
+
     <hr style="margin: 20px 0; border: 0; border-top: 1px solid #eee;">
     
     <div class="form-group">
-      <label>Weight Calibration Factor</label>
+      <label>Weight Calibration Factor (counts/g)</label>
       <input type="number" id="cal_weight" step="0.0001">
       <button onclick="updateCal('weight')">Set</button>
     </div>
@@ -137,6 +158,8 @@ const char index_html[] PROGMEM = R"rawliteral(
       <input type="number" id="cal_rpm" step="0.01">
       <button onclick="updateCal('rpm')">Set</button>
     </div>
+
+    <button class="reset" onclick="resetCal()">Reset Saved Calibration to Defaults</button>
   </div>
 
   <script>
@@ -158,12 +181,38 @@ const char index_html[] PROGMEM = R"rawliteral(
     }
     
     function sendAction(action) {
-      fetch('/action?type=' + action).then(() => alert('Tare Complete!')).catch(err => alert('Error: ' + err));
+      fetch('/action?type=' + action)
+        .then(r => r.text())
+        .then(msg => alert(msg || 'Tare Complete!'))
+        .catch(err => alert('Error: ' + err));
+    }
+
+    function autoCalWeight() {
+      let known = parseFloat(document.getElementById('known_weight').value);
+      if (!known || known <= 0) {
+        alert('Enter a known weight in grams (> 0).');
+        return;
+      }
+      fetch(`/action?type=auto_cal_weight&val=${known}`)
+        .then(r => r.text())
+        .then(msg => { alert(msg); fetchData(); })
+        .catch(err => alert('Error: ' + err));
     }
 
     function updateCal(type) {
       let val = document.getElementById('cal_' + type).value;
-      fetch(`/action?type=cal_${type}&val=${val}`).then(() => alert(type + ' Calibration Updated!')).catch(err => alert('Error: ' + err));
+      fetch(`/action?type=cal_${type}&val=${val}`)
+        .then(r => r.text())
+        .then(msg => alert(msg || (type + ' Calibration Updated!')))
+        .catch(err => alert('Error: ' + err));
+    }
+
+    function resetCal() {
+      if (!confirm('Reset all calibration constants in flash to defaults?')) return;
+      fetch('/action?type=reset_cal')
+        .then(r => r.text())
+        .then(msg => { alert(msg); fetchData(); })
+        .catch(err => alert('Error: ' + err));
     }
 
     setInterval(fetchData, 500);
@@ -171,6 +220,65 @@ const char index_html[] PROGMEM = R"rawliteral(
 </body>
 </html>
 )rawliteral";
+
+// ---------------- NVS Calibration Persistence ----------------
+void loadCalibration() {
+  prefs.begin("windtunnel", true);
+  cal_weight = prefs.getFloat("cal_weight", DEFAULT_CAL_WEIGHT);
+  cal_speed  = prefs.getFloat("cal_speed",  DEFAULT_CAL_SPEED);
+  cal_rpm    = prefs.getFloat("cal_rpm",    DEFAULT_CAL_RPM);
+  prefs.end();
+
+  if (cal_weight == 0.0f || isnan(cal_weight)) cal_weight = DEFAULT_CAL_WEIGHT;
+  if (isnan(cal_speed))                        cal_speed  = DEFAULT_CAL_SPEED;
+  if (isnan(cal_rpm))                          cal_rpm    = DEFAULT_CAL_RPM;
+}
+
+void saveCalibration() {
+  prefs.begin("windtunnel", false);
+  prefs.putFloat("cal_weight", cal_weight);
+  prefs.putFloat("cal_speed",  cal_speed);
+  prefs.putFloat("cal_rpm",    cal_rpm);
+  prefs.end();
+}
+
+void resetCalibration() {
+  prefs.begin("windtunnel", false);
+  prefs.clear();
+  prefs.end();
+
+  cal_weight = DEFAULT_CAL_WEIGHT;
+  cal_speed  = DEFAULT_CAL_SPEED;
+  cal_rpm    = DEFAULT_CAL_RPM;
+  scale.set_scale(cal_weight);
+}
+
+// Calibrate HX711 using a known reference mass (grams) after taring with empty scale.
+String calibrateWeightWithKnownMass(float knownGrams, bool &ok) {
+  ok = false;
+  if (knownGrams <= 0.0f) {
+    return "Calibration failed: known weight must be > 0 g.";
+  }
+
+  // Average 20 raw delta readings (raw - tare offset)
+  float rawDelta = scale.get_value(20);
+  if (fabs(rawDelta) < 100.0f) {
+    return "Calibration failed: raw signal too small (" + String(rawDelta, 1) +
+           "). Place the known weight on the load cell after taring.";
+  }
+
+  float newScale = rawDelta / knownGrams;
+  cal_weight = newScale;
+  scale.set_scale(cal_weight);
+  saveCalibration();
+
+  ok = true;
+  String msg = "Calibrated with " + String(knownGrams, 2) +
+               " g (raw=" + String(rawDelta, 1) +
+               ") -> cal_weight=" + String(cal_weight, 4) + " (saved to NVS)";
+  Serial.println(msg);
+  return msg;
+}
 
 // ---------------- Web Handlers ----------------
 void handleRoot() {
@@ -192,21 +300,46 @@ void handleData() {
 }
 
 void handleAction() {
+  String response = "OK";
+  int statusCode = 200;
+
   if (server.hasArg("type")) {
     String type = server.arg("type");
     if (type == "tare") {
       scale.tare(10);
       Serial.println("System Tared via Web!");
+      response = "Tare Complete!";
+    } else if (type == "auto_cal_weight" && server.hasArg("val")) {
+      float knownGrams = server.arg("val").toFloat();
+      bool ok = false;
+      response = calibrateWeightWithKnownMass(knownGrams, ok);
+      if (!ok) statusCode = 400;
     } else if (type == "cal_weight" && server.hasArg("val")) {
-      cal_weight = server.arg("val").toFloat();
-      scale.set_scale(cal_weight);
+      float v = server.arg("val").toFloat();
+      if (v != 0.0f) {
+        cal_weight = v;
+        scale.set_scale(cal_weight);
+        saveCalibration();
+        response = "cal_weight set to " + String(cal_weight, 4) + " (saved to NVS)";
+      } else {
+        statusCode = 400;
+        response = "Invalid cal_weight (cannot be 0).";
+      }
     } else if (type == "cal_speed" && server.hasArg("val")) {
       cal_speed = server.arg("val").toFloat();
+      saveCalibration();
+      response = "cal_speed set to " + String(cal_speed, 6) + " (saved to NVS)";
     } else if (type == "cal_rpm" && server.hasArg("val")) {
       cal_rpm = server.arg("val").toFloat();
+      saveCalibration();
+      response = "cal_rpm set to " + String(cal_rpm, 4) + " (saved to NVS)";
+    } else if (type == "reset_cal") {
+      resetCalibration();
+      Serial.println("Calibration reset to defaults via Web!");
+      response = "Calibration reset to defaults (cal_weight=" + String(cal_weight, 4) + ")";
     }
   }
-  server.send(200, "text/plain", "OK");
+  server.send(statusCode, "text/plain", response);
 }
 
 // ---------------- Sensor Helpers ----------------
@@ -254,6 +387,15 @@ void setup() {
   Serial.println("Initializing System...");
 
   randomSeed(analogRead(RANDOM_SEED_PIN));
+
+  // Load saved calibration factors from ESP32 NVS flash
+  loadCalibration();
+  Serial.print("Loaded calibration -> cal_weight: ");
+  Serial.print(cal_weight, 4);
+  Serial.print(", cal_speed: ");
+  Serial.print(cal_speed, 6);
+  Serial.print(", cal_rpm: ");
+  Serial.println(cal_rpm, 4);
 
   // Start WiFi Access Point & Web Server
   WiFi.softAP(ssid, password);
@@ -311,13 +453,33 @@ void loop() {
     if (cmd == "ACTION:tare") {
       scale.tare(10);
       Serial.println("Tared via Serial");
+    } else if (cmd.startsWith("ACTION:auto_cal_weight:")) {
+      float knownGrams = cmd.substring(23).toFloat();
+      bool ok = false;
+      String msg = calibrateWeightWithKnownMass(knownGrams, ok);
+      if (!ok) Serial.println(msg);
     } else if (cmd.startsWith("ACTION:cal_weight:")) {
-      cal_weight = cmd.substring(18).toFloat();
-      scale.set_scale(cal_weight);
+      float v = cmd.substring(18).toFloat();
+      if (v != 0.0f) {
+        cal_weight = v;
+        scale.set_scale(cal_weight);
+        saveCalibration();
+        Serial.print("Updated cal_weight (saved to NVS): ");
+        Serial.println(cal_weight, 4);
+      }
     } else if (cmd.startsWith("ACTION:cal_speed:")) {
       cal_speed = cmd.substring(17).toFloat();
+      saveCalibration();
+      Serial.print("Updated cal_speed (saved to NVS): ");
+      Serial.println(cal_speed, 6);
     } else if (cmd.startsWith("ACTION:cal_rpm:")) {
       cal_rpm = cmd.substring(15).toFloat();
+      saveCalibration();
+      Serial.print("Updated cal_rpm (saved to NVS): ");
+      Serial.println(cal_rpm, 4);
+    } else if (cmd == "ACTION:reset_cal") {
+      resetCalibration();
+      Serial.println("Calibration reset to defaults via Serial");
     }
   }
 

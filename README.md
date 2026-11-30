@@ -49,8 +49,11 @@ ESP32 firmware and live Wi-Fi Web Dashboard for a wind tunnel / rotor test bench
 
 ```text
 .
+├── platformio.ini             # PlatformIO project config (ESP32 Dev + lib_deps)
+├── src/
+│   └── main.cpp               # Main firmware (PlatformIO entry point)
 ├── ESP32_WindTunnel/
-│   └── ESP32_WindTunnel.ino   # Main ESP32 Arduino firmware
+│   └── ESP32_WindTunnel.ino   # Same firmware for Arduino IDE
 ├── WIRING_AND_RE_REPORT.md    # Detailed reverse-engineering notes & evidence
 ├── app_firmware.bin           # Original dumped ESP32 app image (0x10000)
 ├── extracted_esp/             # Extracted ESP32 segments & disassembly artifacts
@@ -61,28 +64,44 @@ ESP32 firmware and live Wi-Fi Web Dashboard for a wind tunnel / rotor test bench
 
 ## Dependencies & Flashing
 
+### Option A: PlatformIO (Recommended)
+Dependencies (`CuriousScientist0/ADS1256` and `robtillaart/HX711`) are configured automatically in [`platformio.ini`](platformio.ini):
+
+```bash
+pio run              # Build firmware
+pio run -t upload    # Flash to ESP32 on COM10 (230400 baud)
+pio device monitor   # Open Serial Monitor at 250000 baud
+```
+
+### Option B: Arduino IDE
 1. **Board Package:** [arduino-esp32](https://github.com/espressif/arduino-esp32) (`3.x`, tested against `3.3.10` / ESP-IDF `v5.5.4`), board selected as **ESP32 Dev Module**.
 2. **External Arduino Libraries:**
    - **ADS1256** by *Curious Scientist* (`ADS1256.h`)
    - **HX711** by *Rob Tillaart* (`HX711.h`)
-3. **Built-in ESP32 Core Libraries:** `WiFi.h`, `WebServer.h`, `Wire.h`, `SPI.h` (AS5600 is accessed directly over `Wire`).
+3. **Built-in ESP32 Core Libraries:** `WiFi.h`, `WebServer.h`, `Preferences.h`, `Wire.h`, `SPI.h` (AS5600 is accessed directly over `Wire`).
 
 Open [`ESP32_WindTunnel/ESP32_WindTunnel.ino`](ESP32_WindTunnel/ESP32_WindTunnel.ino) in Arduino IDE, select **ESP32 Dev Module** and your COM port, then compile and upload.
 
-> **Note on Weight Snap Filter:**  
-> `ESP32_WindTunnel.ino` includes `#define ENABLE_WEIGHT_SNAP_FILTER 1` to match the original firmware's behavior (which snaps load cell readings within `±2.0 g` of `{0, 10, 20, 50, 100}` g with small jitter). Change it to `0` if you want raw, un-snapped HX711 output.
+> **Note on Weight Snap Filter & 1 kg Load Cell Calibration:**  
+> `ENABLE_WEIGHT_SNAP_FILTER` is set to **`0`** by default so you get true, un-snapped readings for the 1 kg load cell (the original 5 kg firmware snapped readings within `±2.0 g` of `{0, 10, 20, 50, 100}` g). Calibration factors are stored in ESP32 NVS flash (`Preferences`) and automatically restored on reboot.
 
 ---
 
 ## Usage
 
-### 1. Wi-Fi Web Dashboard
+### 1. Recalibrating the 1 kg Load Cell (1-Click)
+1. Remove all weight from the load cell and click **1. TARE SCALE (ZERO)** on the Web Dashboard (or send `ACTION:tare` over Serial).
+2. Place a known reference mass (e.g. `100` g or `500` g) on the load cell.
+3. Enter the mass in grams in **Auto-Calibrate 1 kg Load Cell** and click **Calibrate** (or send `ACTION:auto_cal_weight:100` over Serial).
+4. The ESP32 averages 20 raw HX711 readings, computes `cal_weight = rawDelta / knownGrams`, applies it immediately, and saves it to NVS flash so it persists across reboots.
+
+### 2. Wi-Fi Web Dashboard
 On boot, the ESP32 starts a Wi-Fi Access Point:
 - **SSID:** `ESP32_WindTunnel`
 - **Password:** `password123`
 - **Dashboard URL:** `http://192.168.4.1`
 
-The web UI polls `/data` every **500 ms** and lets you tare the scale or update calibration multipliers live.
+The web UI polls `/data` every **500 ms** and lets you tare the scale, run 1-click known-weight calibration, or update calibration multipliers live (saved to NVS).
 
 #### HTTP Endpoints
 - `GET /` — Embedded HTML dashboard
@@ -94,17 +113,19 @@ The web UI polls `/data` every **500 ms** and lets you tare the scale or update 
     "rpm": 0.0,
     "torque": 0.0000,
     "power": 0.0000,
-    "cal_weight": 205.5000,
+    "cal_weight": 1027.5000,
     "cal_speed": 0.011614,
     "cal_rpm": 1.0000
   }
   ```
 - `GET /action?type=tare` — Tares the HX711 scale (`10` samples)
-- `GET /action?type=cal_weight&val=<float>` — Updates HX711 scale factor
-- `GET /action?type=cal_speed&val=<float>` — Updates wind speed multiplier (m/s per Hz)
-- `GET /action?type=cal_rpm&val=<float>` — Updates RPM multiplier
+- `GET /action?type=auto_cal_weight&val=<known_grams>` — 1-click known-weight calibration (averages 20 samples, saves `cal_weight` to NVS)
+- `GET /action?type=cal_weight&val=<float>` — Manually sets HX711 scale factor and saves to NVS
+- `GET /action?type=cal_speed&val=<float>` — Updates wind speed multiplier (m/s per Hz) and saves to NVS
+- `GET /action?type=cal_rpm&val=<float>` — Updates RPM multiplier and saves to NVS
+- `GET /action?type=reset_cal` — Clears saved NVS calibration and restores defaults
 
-### 2. Serial Monitor (`250000` baud)
+### 3. Serial Monitor (`250000` baud)
 Every **250 ms**, the ESP32 outputs a single telemetry line:
 ```text
 Millis:12500,Weight:10.12,Speed:4.85,RPM:1420.5,Torque:0.0017,Power:0.2598
@@ -112,9 +133,11 @@ Millis:12500,Weight:10.12,Speed:4.85,RPM:1420.5,Torque:0.0017,Power:0.2598
 
 Send newline-terminated commands over Serial to tare or recalibrate on the fly:
 - `ACTION:tare`
+- `ACTION:auto_cal_weight:<known_grams>`
 - `ACTION:cal_weight:<float>`
 - `ACTION:cal_speed:<float>`
 - `ACTION:cal_rpm:<float>`
+- `ACTION:reset_cal`
 
 ---
 
