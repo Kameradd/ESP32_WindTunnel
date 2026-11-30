@@ -1,5 +1,6 @@
 # ESP32_WindTunnel
 
+Reverse Engineered from Chasna's bachelor thesis.
 ESP32 firmware and live Wi-Fi Web Dashboard for a wind tunnel / rotor test bench that measures **weight (force/load)**, **wind speed**, **motor RPM**, **torque**, and **mechanical power**.
 
 ## Hardware
